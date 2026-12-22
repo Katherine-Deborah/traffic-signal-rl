@@ -131,6 +131,7 @@ class TrafficEnv(gym.Env):
         self.green_duration:    int  = 0   # seconds in current green phase
         self.step_count:        int  = 0
         self._sumo_running:     bool = False
+        self.tripinfo_path: Optional[str] = None  # set to log every vehicle's trip
         self._prev_waiting:    float = 0.0  # for reward.type == "delta_waiting"
 
         # ── Metric accumulators (reset each episode) ─────────────────────────
@@ -155,9 +156,12 @@ class TrafficEnv(gym.Env):
         # episodes. Deterministic when reset(seed=...) is given, since the
         # SUMO seed is drawn from Gymnasium's np_random.
         sumo_seed = int(self.np_random.integers(0, 2**31 - 1))
-        self._traci.start(
-            self._sumo_cmd + ["--seed", str(sumo_seed)], label=self.label
-        )
+        cmd = self._sumo_cmd + ["--seed", str(sumo_seed)]
+        if self.tripinfo_path:
+            cmd += ["--tripinfo-output", self.tripinfo_path,
+                    "--tripinfo-output.write-unfinished", "true",
+                    "--tripinfo-output.write-undeparted", "true"]
+        self._traci.start(cmd, label=self.label)
         self._sumo_running = True
 
         self._discover_phases()
@@ -450,9 +454,9 @@ class TrafficEnv(gym.Env):
         if not self._ep_waiting:
             return {}
         return {
-            "mean_waiting_time": float(np.mean(self._ep_waiting)),
-            "max_waiting_time":  float(np.max(self._ep_waiting)),
-            "total_waiting_time": float(np.sum(self._ep_waiting)),
+            # Waiting time summed over all vehicles on the approaches, averaged
+            # over decision steps. NOT per vehicle: see env/trip_metrics.py.
+            "mean_summed_wait":  float(np.mean(self._ep_waiting)),
             "mean_queue_length": float(np.mean(self._ep_queues)),
             "max_queue_length":  float(np.max(self._ep_queues)),
         }

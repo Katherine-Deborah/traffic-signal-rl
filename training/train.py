@@ -36,6 +36,7 @@ from agents.base_agent import get_device
 from agents.dqn_agent import DQNAgent
 from agents.ppo_agent import PPOAgent
 from env.traffic_env import TrafficEnv
+from training.evaluate import run_episode
 
 
 # ──────────────────────────────────────────────
@@ -92,9 +93,23 @@ def _progress_path(ckpt_dir: str, algo: str) -> str:
     return os.path.join(ckpt_dir, f"{algo}_progress.json")
 
 
-def _save_progress(ckpt_dir: str, algo: str, episode: int, best_reward: float) -> None:
+def _validate(env: TrafficEnv, agent, config: Dict[str, Any], is_ppo: bool) -> float:
+    """Mean per-vehicle delay of the greedy policy on the validation seeds.
+
+    Uses a second SUMO connection, so call it only between training episodes:
+    the training env must be reset() before it is stepped again.
+    """
+    val_env = TrafficEnv(env.config, label="validation")
+    delays = [
+        run_episode(val_env, agent, is_ppo=is_ppo, seed=s)["mean_delay"]
+        for s in config["training"]["val_seeds"]
+    ]
+    return float(np.mean(delays))
+
+
+def _save_progress(ckpt_dir: str, algo: str, episode: int, best_delay: float) -> None:
     with open(_progress_path(ckpt_dir, algo), "w") as f:
-        json.dump({"episode": episode, "best_reward": best_reward}, f)
+        json.dump({"episode": episode, "best_val_delay": best_delay}, f)
 
 
 def _load_progress(ckpt_dir: str, algo: str) -> Optional[Tuple[int, float]]:
@@ -103,7 +118,7 @@ def _load_progress(ckpt_dir: str, algo: str) -> Optional[Tuple[int, float]]:
         return None
     with open(path) as f:
         data = json.load(f)
-    return data["episode"], data["best_reward"]
+    return data["episode"], data.get("best_val_delay", np.inf)
 
 
 # ──────────────────────────────────────────────
@@ -117,7 +132,7 @@ def _train_dqn(
     writer:  SummaryWriter,
     run_name: str,
     start_episode: int = 0,
-    best_reward: float = -np.inf,
+    best_delay: float = np.inf,
 ) -> None:
     num_episodes    = config["training"]["num_episodes"]
     log_interval    = config["training"]["log_interval"]
@@ -132,7 +147,7 @@ def _train_dqn(
 
     if start_episode > 0:
         print(f"[DQN] Resuming from episode {start_episode}/{num_episodes} "
-              f"(best_reward so far: {best_reward:.2f})")
+              f"(best validation delay: {best_delay:.1f}s)")
 
     global_step = 0
     t0          = time.time()
@@ -171,7 +186,7 @@ def _train_dqn(
         # TensorBoard
         writer.add_scalar("train/episode_reward",    ep_reward,                        episode)
         writer.add_scalar("train/epsilon",           agent_metrics.get("epsilon", 0),  episode)
-        writer.add_scalar("train/mean_waiting_time", metrics.get("mean_waiting_time", 0), episode)
+        writer.add_scalar("train/mean_summed_wait", metrics.get("mean_summed_wait", 0), episode)
         writer.add_scalar("train/mean_queue_length", metrics.get("mean_queue_length", 0), episode)
 
         # MLflow
@@ -184,16 +199,20 @@ def _train_dqn(
             step=episode,
         )
 
-        if ep_reward > best_reward:
-            best_reward = ep_reward
-            agent.save(os.path.join(ckpt_dir, f"dqn_best.pt"))
+        if (episode + 1) % config["training"]["val_interval"] == 0 or episode + 1 == num_episodes:
+            val_delay = _validate(env, agent, config, is_ppo=False)
+            mlflow.log_metric("val_delay", val_delay, step=episode)
+            print(f"[DQN] Ep {episode+1}: validation delay {val_delay:.1f}s/veh")
+            if val_delay < best_delay:
+                best_delay = val_delay
+                agent.save(os.path.join(ckpt_dir, "dqn_best.pt"))
 
         if (episode + 1) % log_interval == 0:
             elapsed = time.time() - t0
             print(
                 f"[DQN] Ep {episode+1:4d}/{num_episodes}  "
                 f"reward={ep_reward:7.2f}  "
-                f"wait={metrics.get('mean_waiting_time', 0):6.1f}s  "
+                f"summed_wait={metrics.get('mean_summed_wait', 0):6.1f}s  "
                 f"queue={metrics.get('mean_queue_length', 0):5.1f}  "
                 f"ε={agent_metrics.get('epsilon', 0):.3f}  "
                 f"elapsed={elapsed:.0f}s"
@@ -207,15 +226,15 @@ def _train_dqn(
 
         if (episode + 1) % latest_interval == 0:
             agent.save(os.path.join(ckpt_dir, "dqn_latest.pt"))
-            _save_progress(ckpt_dir, "dqn", episode + 1, best_reward)
+            _save_progress(ckpt_dir, "dqn", episode + 1, best_delay)
 
     # Save final
     final_path = os.path.join(ckpt_dir, "dqn_final.pt")
     agent.save(final_path)
     if config["mlflow"]["log_artifacts"]:
         mlflow.log_artifact(final_path)
-    _save_progress(ckpt_dir, "dqn", num_episodes, best_reward)
-    print(f"\n[DQN] Training complete. Best reward: {best_reward:.2f}")
+    _save_progress(ckpt_dir, "dqn", num_episodes, best_delay)
+    print(f"\n[DQN] Training complete. Best validation delay: {best_delay:.1f}s")
 
 
 # ──────────────────────────────────────────────
@@ -229,7 +248,7 @@ def _train_ppo(
     writer:  SummaryWriter,
     run_name: str,
     start_episode: int = 0,
-    best_reward: float = -np.inf,
+    best_delay: float = np.inf,
 ) -> None:
     num_episodes    = config["training"]["num_episodes"]
     log_interval    = config["training"]["log_interval"]
@@ -244,7 +263,7 @@ def _train_ppo(
 
     if start_episode > 0:
         print(f"[PPO] Resuming from episode {start_episode}/{num_episodes} "
-              f"(best_reward so far: {best_reward:.2f})")
+              f"(best validation delay: {best_delay:.1f}s)")
 
     episode     = start_episode
     global_step = 0
@@ -278,7 +297,7 @@ def _train_ppo(
                 metrics = env.get_episode_metrics()
 
                 writer.add_scalar("train/episode_reward",    ep_reward,                          episode)
-                writer.add_scalar("train/mean_waiting_time", metrics.get("mean_waiting_time", 0), episode)
+                writer.add_scalar("train/mean_summed_wait", metrics.get("mean_summed_wait", 0), episode)
                 writer.add_scalar("train/mean_queue_length", metrics.get("mean_queue_length", 0), episode)
 
                 mlflow.log_metrics(
@@ -286,16 +305,20 @@ def _train_ppo(
                     step=episode,
                 )
 
-                if ep_reward > best_reward:
-                    best_reward = ep_reward
-                    agent.save(os.path.join(ckpt_dir, "ppo_best.pt"))
+                if (episode + 1) % config["training"]["val_interval"] == 0 or episode + 1 == num_episodes:
+                    val_delay = _validate(env, agent, config, is_ppo=True)
+                    mlflow.log_metric("val_delay", val_delay, step=episode)
+                    print(f"[PPO] Ep {episode+1}: validation delay {val_delay:.1f}s/veh")
+                    if val_delay < best_delay:
+                        best_delay = val_delay
+                        agent.save(os.path.join(ckpt_dir, "ppo_best.pt"))
 
                 if (episode + 1) % log_interval == 0:
                     elapsed = time.time() - t0
                     print(
                         f"[PPO] Ep {episode+1:4d}/{num_episodes}  "
                         f"reward={ep_reward:7.2f}  "
-                        f"wait={metrics.get('mean_waiting_time', 0):6.1f}s  "
+                        f"summed_wait={metrics.get('mean_summed_wait', 0):6.1f}s  "
                         f"queue={metrics.get('mean_queue_length', 0):5.1f}  "
                         f"elapsed={elapsed:.0f}s"
                     )
@@ -308,7 +331,7 @@ def _train_ppo(
 
                 if (episode + 1) % latest_interval == 0:
                     agent.save(os.path.join(ckpt_dir, "ppo_latest.pt"))
-                    _save_progress(ckpt_dir, "ppo", episode + 1, best_reward)
+                    _save_progress(ckpt_dir, "ppo", episode + 1, best_delay)
 
                 episode   += 1
                 ep_reward  = 0.0
@@ -330,8 +353,8 @@ def _train_ppo(
     agent.save(final_path)
     if config["mlflow"]["log_artifacts"]:
         mlflow.log_artifact(final_path)
-    _save_progress(ckpt_dir, "ppo", num_episodes, best_reward)
-    print(f"\n[PPO] Training complete. Best reward: {best_reward:.2f}")
+    _save_progress(ckpt_dir, "ppo", num_episodes, best_delay)
+    print(f"\n[PPO] Training complete. Best validation delay: {best_delay:.1f}s")
 
 
 # ──────────────────────────────────────────────
@@ -366,12 +389,17 @@ def train(
         raise ValueError(f"Unknown algorithm: {algo}. Choose 'dqn' or 'ppo'.")
 
     start_episode = 0
-    best_reward   = -np.inf
+    best_delay    = np.inf
+    if not resume:
+        # A fresh run must not leave an older run's progress for a later --resume.
+        for stale in (_progress_path(ckpt_dir, algo), os.path.join(ckpt_dir, f"{algo}_latest.pt")):
+            if os.path.exists(stale):
+                os.remove(stale)
     if resume:
         progress = _load_progress(ckpt_dir, algo)
         latest_ckpt = os.path.join(ckpt_dir, f"{algo}_latest.pt")
         if progress is not None and os.path.exists(latest_ckpt):
-            start_episode, best_reward = progress
+            start_episode, best_delay = progress
             agent.load(latest_ckpt)
         else:
             print(f"[{algo.upper()}] --resume given but no progress checkpoint found; starting fresh.")
@@ -395,9 +423,9 @@ def train(
         print(f"MLflow run id: {run.info.run_id}")
 
         if algo == "dqn":
-            _train_dqn(env, agent, config, writer, run_name, start_episode, best_reward)
+            _train_dqn(env, agent, config, writer, run_name, start_episode, best_delay)
         else:
-            _train_ppo(env, agent, config, writer, run_name, start_episode, best_reward)
+            _train_ppo(env, agent, config, writer, run_name, start_episode, best_delay)
 
     writer.close()
     env.close()
