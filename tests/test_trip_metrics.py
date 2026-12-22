@@ -17,6 +17,8 @@ def test_counts_finished_unfinished_and_never_entered(tmp_path):
     assert m["vehicles_arrived"] == 1
     assert m["vehicles_never_entered"] == 1
     assert m["mean_delay"] == pytest.approx((30 + 53 + 100) / 3)
+    assert m["max_delay"] == pytest.approx(100)
+    assert m["p95_delay"] == pytest.approx(53)
     assert m["mean_stopped_wait"] == pytest.approx(20)
 
 
