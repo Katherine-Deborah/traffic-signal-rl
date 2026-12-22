@@ -249,8 +249,9 @@ instance — see `tests/test_max_pressure.py`.
 3. Creates the agent and tracking writers (MLflow + TensorBoard).
 4. Runs episodes, logging `episode_reward`, `mean_waiting_time`,
    `mean_queue_length`, and agent-specific metrics at every episode.
-5. Saves the **best checkpoint** (highest cumulative reward) and periodic
-   checkpoints every 100 episodes.
+5. Every `training.val_interval` (20) episodes, runs the greedy policy on the
+   validation seeds (5000–5002) and saves the **best checkpoint** (lowest delay
+   per vehicle). Periodic checkpoints are also saved every 100 episodes.
 
 ```bash
 python training/train.py --algo dqn --gui       # watch in SUMO GUI
@@ -262,8 +263,20 @@ mlflow ui --backend-store-uri mlruns               # then open localhost:5000
 
 Runs each controller (Fixed-time, Max-Pressure, DQN, PPO) for 5 episodes without
 exploration on the *same* held-out traffic seeds (10000–10004), disjoint from
-training, and computes mean ± std for mean waiting time, mean queue length, max
-waiting time, and episode reward.
+training and validation, and reports mean ± std across them.
+
+Metrics come from SUMO's `tripinfo` log (`env/trip_metrics.py`), one row per
+vehicle, including vehicles unfinished or never let onto the road at the end:
+
+| Metric | Meaning |
+|---|---|
+| `mean_delay` | `timeLoss + departDelay`: time lost to driving slowly, plus time queued before entering |
+| `p95_delay`, `max_delay` | the same per vehicle, 95th percentile and worst case |
+| `mean_stopped_wait` | time halted on the road only |
+| `vehicles_arrived`, `vehicles_never_entered` | throughput and unserved demand |
+
+The `waiting_time` used in the state, reward and training curves is different:
+it is summed over all vehicles currently waiting, not per vehicle.
 
 ```bash
 python training/evaluate.py --scenario high --episodes 10
@@ -281,21 +294,21 @@ Trains DQN four times — once per reward type (`waiting_time`, `queue_length`,
 
 ![Reward ablation](../results/plots/reward_ablation.png)
 
-| Reward type | Mean wait (s) |
+| Reward type | Delay per vehicle (s) |
 |---|:---:|
-| `waiting_time` | 12.2 ± 0.9 |
-| `queue_length` | 11.7 ± 0.9 |
-| `combined` | 13.3 ± 1.2 |
-| `delta_waiting` | 277,377 ± 6,502 (**total gridlock**) |
+| `waiting_time` | 15.9 ± 0.2 |
+| `queue_length` | 15.8 ± 0.2 |
+| `combined` | 16.0 ± 0.3 |
+| `delta_waiting` | 925 ± 30 (**gridlock**) |
 
-The first three are statistically indistinguishable. `delta_waiting` trains
-smoothly (bounded per-step reward, loss curves look normal) but the resulting
-*greedy* policy gridlocks the intersection at evaluation time — because
-`delta_waiting = waiting[t-1] − waiting[t]` only rewards the marginal change in
-congestion, a policy that keeps the intersection permanently near-saturated can
-still score close to zero every step. Worth remembering if citing this project:
-`delta_waiting` needs to be paired with something that anchors absolute
-congestion (e.g. `combined` with a delta component) to avoid this failure mode.
+The first three are level. `delta_waiting` trains with a bounded per-step
+reward, but its greedy policy gridlocks the intersection at evaluation:
+`waiting[t-1] − waiting[t]` only rewards the change in congestion, so staying
+permanently near-saturated can still score close to zero. It needs a term that
+anchors absolute congestion.
+
+The ablation models (both experiments) were trained for 200 episodes and picked
+by training-episode reward, not on validation seeds; only their evaluation is new.
 
 ### Experiment 2: State Feature Ablation (`experiments/state_ablation.py`)
 
@@ -311,20 +324,17 @@ Trains DQN five times with different feature subsets:
 
 ![State ablation](../results/plots/state_ablation.png)
 
-| Variant | Mean wait (s) |
+| Variant | Delay per vehicle (s) |
 |---|:---:|
-| `full` | 12.5 ± 0.9 |
-| `no_density` | 12.2 ± 1.1 |
-| `no_waiting` | 12.4 ± 0.6 |
-| `no_phase` | 13.7 ± 0.7 |
-| `queue_only` | 12.1 ± 1.2 |
+| `full` | 15.9 ± 0.2 |
+| `no_density` | 15.9 ± 0.2 |
+| `no_waiting` | 15.9 ± 0.1 |
+| `no_phase` | 16.2 ± 0.2 |
+| `queue_only` | 15.9 ± 0.3 |
 
-Four of five variants are statistically indistinguishable; `no_phase` is the
-exception (nominally worse, visibly larger max-wait: 165s vs. ~90-100s in the
-underlying CSV) — consistent with not knowing which direction has right-of-way
-being the one thing a controller genuinely can't do without. `queue_only`
-performing on par with `full` means queue length is close to a sufficient
-statistic for this single-intersection MDP.
+All five are within about 0.3 s. `no_phase` is nominally worst, but with one
+training run per variant that is not evidence that it matters. Normal demand
+appears too easy to separate these feature sets.
 
 ---
 
@@ -341,7 +351,9 @@ statistic for this single-intersection MDP.
 | `reward` | `type: "waiting_time"` | Reward function |
 | `dqn` | `epsilon_decay: 0.99` | Per-episode exploration decay (floor ~episode 300) |
 | `training` | `num_episodes: 500` | Total training episodes |
-| `training` | `log_interval: 25` | Print progress every N episodes |
+| `training` | `val_interval: 20` | Episodes between validation checks |
+| `training` | `val_seeds` | Traffic seeds used only to pick the best model |
+| `training` | `log_interval: 5` | Print progress every N episodes |
 | `training` | `device: "auto"` | `"auto"` uses GPU if available, else CPU |
 
 ## Outputs Summary
@@ -392,17 +404,14 @@ the five variants now perform indistinguishably rather than showing a clear
 "phase matters most" trend, which was almost certainly noise from a single
 deterministic rollout.
 
-**A known failure mode, found via the training curves, not hidden from them:**
-DQN episode 448 (seed 490) shows a queue length of 16.3 vehicles and mean
-waiting time of 1275s — both roughly 5–100x the typical value. SUMO's
-`time-to-teleport` is disabled (`-1`) in this project so gridlocked vehicles are
-never force-removed, which is realistic but means a sufficiently bad sequence of
-actions can trigger a queue buildup the agent doesn't clear before the episode's
-1-hour time limit. It's a single episode out of 500 and training recovers
-immediately after, but it's a real limitation of a fixed-horizon
-single-intersection formulation. `training/plot_curves.py` clips the y-axis to
-the 1st–99th percentile so this doesn't dominate the plot, and annotates which
-point was clipped.
+**Gridlock is possible.** SUMO's `time-to-teleport` is disabled (`-1`), so stuck
+vehicles are never removed. A bad enough run of actions can build a queue the
+agent does not clear within the episode.
+
+**An average can hide starvation.** The older headline number summed waiting
+time over all queued vehicles and was wrongly labelled as per vehicle. The
+per-vehicle mean is the honest headline, but it is less sensitive to a few
+approaches left stuck, so `p95_delay` and `max_delay` are reported alongside.
 
 ## Resumable Training (`training/train.py --resume`, `scripts/run_pipeline.py`)
 

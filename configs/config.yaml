@@ -71,10 +71,12 @@ training:
   latest_interval: 10      # save {algo}_latest.pt + progress.json every N episodes, for --resume
   checkpoint_dir: "results/checkpoints"
   seed: 42
+  val_interval: 20         # every N episodes, score the greedy policy and keep the best
+  val_seeds: [5000, 5001, 5002]  # disjoint from training (42+) and test (10000+) seeds
   device: "auto"           # "auto" | "cpu" | "cuda"
 
 mlflow:
-  experiment_name: "traffic_rl"
+  experiment_name: "traffic_rl_v2"
   tracking_uri: "mlruns"
   log_artifacts: true
 

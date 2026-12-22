@@ -75,7 +75,7 @@ def plot_training_curves(config: dict, output: str) -> None:
     curves: Dict[str, Dict[str, List]] = {}
     for algo in ["dqn", "ppo"]:
         steps, rewards = _merged_history(client, experiment, algo, "episode_reward")
-        _,     waits   = _merged_history(client, experiment, algo, "mean_waiting_time")
+        _,     waits   = _merged_history(client, experiment, algo, "mean_summed_wait")
         if not steps:
             print(f"  No MLflow runs found for '{algo}' — skipping.")
             continue
@@ -93,7 +93,7 @@ def plot_training_curves(config: dict, output: str) -> None:
         steps = data["steps"]
         for ax, key, label in [
             (axes[0], "reward", "Episode Reward"),
-            (axes[1], "waiting", "Mean Waiting Time (s)"),
+            (axes[1], "waiting", "Summed Wait of Queued Vehicles (s)"),
         ]:
             raw = data[key]
             if not raw:

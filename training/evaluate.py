@@ -19,6 +19,7 @@ Output
 import argparse
 import os
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
@@ -39,6 +40,7 @@ from agents.ppo_agent import PPOAgent
 from baselines.fixed_time import FixedTimeController
 from baselines.max_pressure import MaxPressureController
 from env.traffic_env import TrafficEnv
+from env.trip_metrics import trip_metrics
 
 
 # ──────────────────────────────────────────────
@@ -67,6 +69,19 @@ def make_env(config: Dict[str, Any], scenario: str, gui: bool = False) -> Traffi
 def run_episode(
     env: TrafficEnv, controller, is_ppo: bool = False, seed: Optional[int] = None
 ) -> Dict[str, float]:
+    with tempfile.TemporaryDirectory() as tmp:
+        env.tripinfo_path = os.path.join(tmp, "tripinfo.xml")
+        try:
+            metrics = _drive(env, controller, is_ppo, seed)
+            env.close()  # SUMO finishes writing the trip file on close
+            metrics.update(trip_metrics(env.tripinfo_path))
+        finally:
+            env.close()
+            env.tripinfo_path = None
+    return metrics
+
+
+def _drive(env: TrafficEnv, controller, is_ppo: bool, seed: Optional[int]) -> Dict[str, float]:
     state, _ = env.reset(seed=seed)
     done      = False
     ep_reward = 0.0
@@ -126,7 +141,7 @@ def evaluate(
         all_metrics.append(m)
         print(
             f"    ep {ep+1:2d}  reward={m['episode_reward']:7.2f}  "
-            f"wait={m.get('mean_waiting_time',0):6.1f}s  "
+            f"delay={m['mean_delay']:6.1f}s/veh  "
             f"queue={m.get('mean_queue_length',0):5.1f}"
         )
 
@@ -161,9 +176,9 @@ def plot_comparison(
     _set_paper_style()
 
     metrics_to_plot = [
-        ("mean_waiting_time_mean", "Mean Waiting Time (s)"),
+        ("mean_delay_mean",        "Mean Delay per Vehicle (s)"),
         ("mean_queue_length_mean", "Mean Queue Length (vehicles)"),
-        ("episode_reward_mean",    "Mean Episode Reward"),
+        ("vehicles_arrived_mean",  "Vehicles Finished"),
     ]
 
     controllers = [r["controller"] for r in results]
@@ -203,16 +218,16 @@ def plot_comparison(
 
 def print_results_table(results: List[Dict[str, Any]], baseline_name: str = "Fixed-time") -> None:
     keys = [
-        "mean_waiting_time_mean",
-        "mean_queue_length_mean",
-        "max_waiting_time_mean",
-        "episode_reward_mean",
+        "mean_delay_mean",
+        "mean_stopped_wait_mean",
+        "vehicles_arrived_mean",
+        "vehicles_never_entered_mean",
     ]
     labels = [
-        "Waiting Time (s)",
-        "Queue Length",
-        "Max Wait (s)",
-        "Episode Reward",
+        "Delay (s/veh)",
+        "Stopped (s/veh)",
+        "Finished",
+        "Never entered",
     ]
 
     baseline = next((r for r in results if r["controller"] == baseline_name), None)
@@ -237,10 +252,10 @@ def print_results_table(results: List[Dict[str, Any]], baseline_name: str = "Fix
         for rl_result in results:
             if rl_result["controller"] == baseline_name:
                 continue
-            wait_bl  = baseline.get("mean_waiting_time_mean", 1)
-            wait_rl  = rl_result.get("mean_waiting_time_mean", 1)
+            wait_bl  = baseline.get("mean_delay_mean", 1)
+            wait_rl  = rl_result.get("mean_delay_mean", 1)
             pct_wait = (wait_bl - wait_rl) / wait_bl * 100 if wait_bl > 0 else 0
-            print(f"    {rl_result['controller']}: {pct_wait:+.1f}% waiting time")
+            print(f"    {rl_result['controller']}: {pct_wait:+.1f}% lower delay")
 
     print("═" * 72)
 

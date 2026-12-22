@@ -95,12 +95,12 @@ def _train_variant(
     ckpt_path = os.path.join(ckpt_dir, "dqn_best.pt")
 
     start_episode = 0
-    best_reward   = -np.inf
+    best_delay    = np.inf
     if resume:
         progress    = _load_progress(ckpt_dir, "dqn")
         latest_ckpt = os.path.join(ckpt_dir, "dqn_latest.pt")
         if progress is not None and os.path.exists(latest_ckpt):
-            start_episode, best_reward = progress
+            start_episode, best_delay = progress
             agent.load(latest_ckpt)
 
     mlflow.set_tracking_uri(config["mlflow"]["tracking_uri"])
@@ -120,7 +120,7 @@ def _train_variant(
             "scenario":    scenario,
             "episodes":    n_episodes,
         })
-        _train_dqn(env, agent, config, writer, run_name, start_episode, best_reward)
+        _train_dqn(env, agent, config, writer, run_name, start_episode, best_delay)
 
     writer.close()
     env.close()
@@ -141,15 +141,15 @@ def _plot_ablation(
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
     controllers = [r["controller"] for r in results]
-    wait_means  = [r.get("mean_waiting_time_mean", 0) for r in results]
-    wait_stds   = [r.get("mean_waiting_time_std",  0) for r in results]
+    wait_means  = [r.get("mean_delay_mean", 0) for r in results]
+    wait_stds   = [r.get("mean_delay_std",  0) for r in results]
     queue_means = [r.get("mean_queue_length_mean", 0) for r in results]
     queue_stds  = [r.get("mean_queue_length_std",  0) for r in results]
 
     palette = sns.color_palette("Set2", len(controllers))
 
     for ax, means, stds, ylabel in [
-        (axes[0], wait_means,  wait_stds,  "Mean Waiting Time (s)"),
+        (axes[0], wait_means,  wait_stds,  "Mean Delay per Vehicle (s)"),
         (axes[1], queue_means, queue_stds, "Mean Queue Length"),
     ]:
         bars = ax.bar(controllers, means, yerr=stds, capsize=5,
@@ -231,8 +231,8 @@ def reward_ablation(
     # ── Report ───────────────────────────────────────────────────────────────
     print("\n── Results ──")
     for r in results:
-        wt = r.get("mean_waiting_time_mean", 0)
-        print(f"  {r['controller']:<25}  waiting={wt:.1f}s")
+        wt = r.get("mean_delay_mean", 0)
+        print(f"  {r['controller']:<25}  delay={wt:.1f}s")
 
     _plot_ablation(results, config["logging"]["plots_dir"], "Reward Function Ablation")
 

@@ -5,30 +5,42 @@
 ![Python](https://img.shields.io/badge/python-3.11-informational)
 
 DQN and PPO, implemented from scratch in PyTorch, learn to run a 4-way traffic
-signal in [SUMO](https://sumo.dlr.de/) — cutting average wait time 91% versus a
-naive fixed-time schedule, and roughly matching **Max-Pressure**, the strong
-non-learned baseline used throughout the traffic-signal-RL literature.
+signal in [SUMO](https://sumo.dlr.de/). On normal traffic they cut average delay
+per vehicle 47% versus an equal-split fixed-time schedule, level with
+**Max-Pressure**, a strong non-learned baseline used throughout the
+traffic-signal-RL literature.
 
 **[→ Read the case study](https://claude.ai/code/artifact/1450e324-cde9-4644-a414-7607c999f9f5)**
-for the full story — the intersection mechanics, the correctness bugs found
-along the way, and the honest failure case under saturated traffic.
+for the intersection mechanics and the correctness bugs found along the way. Its
+result numbers predate the per-vehicle measurement below.
 
 ## Results at a glance
 
-Evaluated on 5 held-out traffic seeds (mean ± std seconds of wait per vehicle):
+**Delay per vehicle** is the time lost to driving below desired speed plus the
+time spent queued before the vehicle could enter the road, averaged over every
+vehicle, including those unfinished when the hour ends. Mean ± std over 5
+held-out traffic seeds, in seconds:
 
-| Controller | Mean wait (s) | vs. fixed-time |
+| Controller | Normal traffic | Heavy traffic (oversaturated) |
 |---|:---:|:---:|
-| Fixed-time (naive) | 134.9 ± 4.0 | — |
-| Max-Pressure (strong baseline) | 12.4 ± 1.1 | −90.8% |
-| DQN | 11.9 ± 0.9 | −91.2% |
-| PPO | 11.8 ± 1.0 | −91.2% |
+| Fixed-time (equal split) | 29.8 ± 0.5 | 672 ± 15 |
+| Max-Pressure | 15.9 ± 0.2 | 220 ± 25 |
+| DQN | 15.9 ± 0.2 | 173 ± 21 |
+| PPO | 15.9 ± 0.2 | 419 ± 84 |
+
+Read the heavy-traffic column with care:
+
+- Both agents were trained on normal traffic, and each result is from **one
+  training run**.
+- DQN's lead is fragile: its last-episode model scores 629 s there, against 173 s
+  for the model picked on validation traffic (normal demand).
+- Averages hide stuck vehicles: the worst delay under DQN is 2142 s, longer than
+  under fixed-time (1520 s).
 
 ![Controller comparison](results/plots/comparison.png)
 
-**See it running** — same traffic realisation for all four controllers; watch
-the queue on the north approach back up under fixed-time while it stays short
-under the other three:
+**See it running** — same traffic for all four controllers (recorded with an
+earlier DQN and PPO training run):
 
 <table>
 <tr>
@@ -41,15 +53,11 @@ under the other three:
 </tr>
 </table>
 
-RL ties the strong baseline on ordinary traffic — but loses badly on traffic
-heavier than what it trained on. See the [case study](https://claude.ai/code/artifact/1450e324-cde9-4644-a414-7607c999f9f5#catch)
-for that result and the reward-shaping failure mode found alongside it.
-
 ## Quick start
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests/                     # 24 unit tests, no SUMO needed
+python -m pytest tests/                     # 26 unit tests, no SUMO needed
 python network/generate_network.py          # generate the SUMO network + routes
 python training/train.py --algo dqn         # ~1 hr
 python training/train.py --algo ppo         # ~45 min
@@ -98,7 +106,7 @@ traffic/
 ├── training/                 # train.py, evaluate.py, plot_curves.py
 ├── experiments/               # Reward and state-feature ablations
 ├── scripts/run_pipeline.py   # Full pipeline, resumable via --start-from
-├── tests/                    # 24 unit tests, no SUMO needed
+├── tests/                    # 26 unit tests, no SUMO needed
 └── results/                  # Checkpoints, metrics, plots
 ```
 
@@ -108,9 +116,9 @@ traffic/
 python -m pytest tests/
 ```
 
-24 unit tests cover the pieces that fail silently: replay-buffer shapes, the
+26 unit tests cover the pieces that fail silently: replay-buffer shapes, the
 epsilon schedule, hand-verified GAE computations, and Max-Pressure's
-phase-pressure arithmetic — all runnable without a SUMO installation.
+phase-pressure arithmetic, and the per-vehicle metrics — all runnable without a SUMO installation.
 
 ## License
 
