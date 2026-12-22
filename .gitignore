@@ -18,6 +18,9 @@ results/tensorboard/
 # Intermediate training checkpoints (keep best/final/ablation only)
 results/checkpoints/dqn_ep*.pt
 results/checkpoints/ppo_ep*.pt
+results/checkpoints/seed*/*_ep*.pt
+results/checkpoints/seed*/*_final.pt
+results/logs/
 
 # --resume checkpoints (transient; superseded by *_best.pt / *_final.pt on completion)
 results/checkpoints/**/*_latest.pt

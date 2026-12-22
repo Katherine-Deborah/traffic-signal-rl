@@ -50,7 +50,7 @@ class FixedTimeController:
         cumulative = 0.0
         for i, split in enumerate(self.phase_splits):
             cumulative += split * self.cycle_time
-            if time_in_cycle < cumulative:
+            if time_in_cycle < round(cumulative, 6):  # float splits must not stretch a phase
                 return i
 
         return self.num_phases - 1

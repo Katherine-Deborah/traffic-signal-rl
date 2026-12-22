@@ -39,6 +39,7 @@ from agents.dqn_agent import DQNAgent
 from agents.ppo_agent import PPOAgent
 from baselines.fixed_time import FixedTimeController
 from baselines.max_pressure import MaxPressureController
+from baselines.random_policy import RandomController
 from env.traffic_env import TrafficEnv
 from env.trip_metrics import trip_metrics
 
@@ -159,6 +160,48 @@ def evaluate(
 
 
 # ──────────────────────────────────────────────
+#  Tuned fixed-time and multi-seed helpers
+# ──────────────────────────────────────────────
+
+def fixed_time_from_greens(main: int, left: int, delta_time: int) -> FixedTimeController:
+    """Seconds per phase, in the order NS main, NS left, EW main, EW left."""
+    cycle = 2 * (main + left)
+    return FixedTimeController(
+        cycle_time=cycle, delta_time=delta_time, num_phases=4,
+        phase_splits=[main / cycle, left / cycle, main / cycle, left / cycle],
+    )
+
+
+def tune_fixed_time(config: Dict[str, Any], scenario: str) -> Tuple[int, int]:
+    """Grid-search green times on the validation seeds, never the test seeds."""
+    delta = config["environment"]["delta_time"]
+    env = make_env(config, scenario)
+    scores = {}
+    for main in (15, 20, 25, 30, 35, 40):
+        for left in (15, 20):
+            controller = fixed_time_from_greens(main, left, delta)
+            scores[(main, left)] = np.mean([
+                run_episode(env, controller, seed=s)["mean_delay"]
+                for s in config["training"]["val_seeds"]
+            ])
+    best = min(scores, key=scores.get)
+    print(f"  Tuned fixed-time [{scenario}]: main={best[0]}s left={best[1]}s "
+          f"(validation delay {scores[best]:.1f}s)")
+    return best
+
+
+def aggregate_seeds(name: str, runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Mean of each training seed's test score; std is the spread ACROSS training seeds."""
+    out: Dict[str, Any] = {"controller": name}
+    for key in runs[0]:
+        if key.endswith("_mean"):
+            vals = [r[key] for r in runs]
+            out[key] = float(np.mean(vals))
+            out[key[:-5] + "_std"] = float(np.std(vals))
+    return out
+
+
+# ──────────────────────────────────────────────
 #  Plots (research paper style)
 # ──────────────────────────────────────────────
 
@@ -255,7 +298,7 @@ def print_results_table(results: List[Dict[str, Any]], baseline_name: str = "Fix
             wait_bl  = baseline.get("mean_delay_mean", 1)
             wait_rl  = rl_result.get("mean_delay_mean", 1)
             pct_wait = (wait_bl - wait_rl) / wait_bl * 100 if wait_bl > 0 else 0
-            print(f"    {rl_result['controller']}: {pct_wait:+.1f}% lower delay")
+            print(f"    {rl_result['controller']}: {-pct_wait:+.1f}% delay")
 
     print("═" * 72)
 
@@ -279,7 +322,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--config",   default="configs/config.yaml")
     p.add_argument("--dqn",      default=None, help="Path to DQN checkpoint")
     p.add_argument("--ppo",      default=None, help="Path to PPO checkpoint")
-    p.add_argument("--episodes", type=int, default=5)
+    p.add_argument("--episodes", type=int, default=20, help="Test seeds per controller")
+    p.add_argument("--seeds",    default=None,
+                   help="Training seeds to evaluate, e.g. '0,1,2,3,4'. Loads "
+                        "<checkpoint_dir>/seed<N>/{algo}_best.pt and reports spread across them.")
     p.add_argument("--scenario", default="normal",
                    choices=["normal", "ns_peak", "ew_peak", "high"],
                    help="Used if --scenarios is not given.")
@@ -306,17 +352,15 @@ def run_evaluation(config: Dict[str, Any], scenario: str, args: argparse.Namespa
 
     results: List[Dict[str, Any]] = []
 
-    # ── Fixed-time baseline ──────────────────────────────────────────────────
-    baseline = FixedTimeController(
-        cycle_time = 60,
-        delta_time = config["environment"]["delta_time"],
-        num_phases = num_actions,
-    )
-    results.append(
-        evaluate(config, baseline, "Fixed-time", args.episodes, scenario, args.gui)
-    )
-
-    # ── Max-Pressure baseline (static, no training) ──────────────────────────
+    delta = config["environment"]["delta_time"]
+    greens = tune_fixed_time(config, scenario)
+    baselines = [
+        ("Random", RandomController(num_actions)),
+        ("Fixed-time", FixedTimeController(cycle_time=60, delta_time=delta, num_phases=num_actions)),
+        ("Fixed-tuned", fixed_time_from_greens(*greens, delta)),
+    ]
+    for name, controller in baselines:
+        results.append(evaluate(config, controller, name, args.episodes, scenario, args.gui))
     results.append(
         evaluate(
             config, None, "Max-Pressure", args.episodes, scenario, args.gui,
@@ -324,30 +368,36 @@ def run_evaluation(config: Dict[str, Any], scenario: str, args: argparse.Namespa
         )
     )
 
-    # ── DQN agent ────────────────────────────────────────────────────────────
-    dqn_path = args.dqn or os.path.join(config["training"]["checkpoint_dir"], "dqn_best.pt")
-    if os.path.exists(dqn_path):
-        dqn_agent = DQNAgent(state_size, num_actions, config, device)
-        dqn_agent.load(dqn_path)
-        results.append(
-            evaluate(config, dqn_agent, "DQN", args.episodes, scenario, args.gui)
-        )
-    else:
-        print(f"\n[DQN] checkpoint not found at '{dqn_path}' — skipping.")
-
-    # ── PPO agent ────────────────────────────────────────────────────────────
-    ppo_path = args.ppo or os.path.join(config["training"]["checkpoint_dir"], "ppo_best.pt")
-    if os.path.exists(ppo_path):
-        ppo_agent = PPOAgent(state_size, num_actions, config, device)
-        ppo_agent.load(ppo_path)
-        results.append(
-            evaluate(config, ppo_agent, "PPO", args.episodes, scenario, args.gui, is_ppo=True)
-        )
-    else:
-        print(f"\n[PPO] checkpoint not found at '{ppo_path}' — skipping.")
+    # ── Trained agents: one checkpoint, or one per training seed ─────────────
+    ckpt_dir = config["training"]["checkpoint_dir"]
+    per_seed: List[Dict[str, Any]] = []
+    for name, cls, override in (("DQN", DQNAgent, args.dqn), ("PPO", PPOAgent, args.ppo)):
+        filename = f"{name.lower()}_best.pt"
+        if args.seeds:
+            paths = {s: os.path.join(ckpt_dir, f"seed{s}", filename) for s in args.seeds.split(",")}
+        else:
+            paths = {"": override or os.path.join(ckpt_dir, filename)}
+        runs = []
+        for seed, path in paths.items():
+            if not os.path.exists(path):
+                if args.seeds:
+                    raise FileNotFoundError(path)  # never average over a silently missing seed
+                print(f"\n[{name}] checkpoint not found at '{path}' — skipping.")
+                continue
+            agent = cls(state_size, num_actions, config, device)
+            agent.load(path)
+            runs.append(evaluate(config, agent, name, args.episodes, scenario, args.gui,
+                                 is_ppo=name == "PPO"))
+            per_seed.append({**runs[-1], "training_seed": seed})
+        if args.seeds:
+            results.append(aggregate_seeds(name, runs))
+        else:
+            results.extend(runs)
 
     # ── Report ───────────────────────────────────────────────────────────────
     suffix = "" if scenario == "normal" else f"_{scenario}"
+    if args.seeds:
+        save_results_csv(per_seed, config["logging"]["metrics_dir"], f"per_seed{suffix}.csv")
     print_results_table(results)
     save_results_csv(results, config["logging"]["metrics_dir"], f"evaluation_results{suffix}.csv")
     plot_comparison(results, config["logging"]["plots_dir"], f"comparison{suffix}.png", subtitle=scenario)
