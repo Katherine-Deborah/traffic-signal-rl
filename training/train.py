@@ -36,7 +36,7 @@ from agents.base_agent import get_device
 from agents.dqn_agent import DQNAgent
 from agents.ppo_agent import PPOAgent
 from env.traffic_env import TrafficEnv
-from training.evaluate import run_episode
+from training.evaluate import apply_variant, run_episode
 
 
 # ──────────────────────────────────────────────
@@ -93,17 +93,36 @@ def _progress_path(ckpt_dir: str, algo: str) -> str:
     return os.path.join(ckpt_dir, f"{algo}_progress.json")
 
 
+def _reset(env: TrafficEnv, config: Dict[str, Any], base_seed: int, episode: int):
+    """Start a training episode. With training.demand_range, each episode draws its
+    own demand multiplier from the episode seed, so --resume repeats it."""
+    demand = config["training"].get("demand_range")
+    if demand:
+        env.demand_scale = float(np.random.default_rng(base_seed + episode).uniform(*demand))
+    return env.reset(seed=base_seed + episode)
+
+
 def _validate(env: TrafficEnv, agent, config: Dict[str, Any], is_ppo: bool) -> float:
-    """Mean per-vehicle delay of the greedy policy on the validation seeds.
+    """Per-vehicle delay of the greedy policy on the validation seeds.
+
+    With training.val_scales, returns the geometric mean over those demand levels
+    (two seeds each), so light traffic counts as much as heavy.
 
     Uses a second SUMO connection, so call it only between training episodes:
     the training env must be reset() before it is stepped again.
     """
     val_env = TrafficEnv(env.config, label="validation")
-    delays = [
-        run_episode(val_env, agent, is_ppo=is_ppo, seed=s)["mean_delay"]
-        for s in config["training"]["val_seeds"]
-    ]
+    seeds = config["training"]["val_seeds"]
+    scales = config["training"].get("val_scales")
+    delays = []
+    for scale in scales or [1.0]:
+        val_env.demand_scale = scale
+        delays += [
+            run_episode(val_env, agent, is_ppo=is_ppo, seed=s)["mean_delay"]
+            for s in (seeds[:2] if scales else seeds)
+        ]
+    if scales:
+        return float(np.exp(np.mean(np.log(delays))))
     return float(np.mean(delays))
 
 
@@ -153,7 +172,7 @@ def _train_dqn(
 
     for episode in range(start_episode, num_episodes):
         # Distinct seed per episode → different (but reproducible) traffic
-        state, _ = env.reset(seed=base_seed + episode)
+        state, _ = _reset(env, config, base_seed, episode)
         ep_reward = 0.0
         done      = False
 
@@ -272,7 +291,7 @@ def _train_ppo(
     ep_reward   = 0.0
     t0          = time.time()
 
-    state, _ = env.reset(seed=base_seed + episode)
+    state, _ = _reset(env, config, base_seed, episode)
 
     while episode < num_episodes:
         # ── Collect rollout ──────────────────────────────────────────────────
@@ -337,7 +356,7 @@ def _train_ppo(
 
                 episode   += 1
                 ep_reward  = 0.0
-                state, _   = env.reset(seed=base_seed + episode)
+                state, _   = _reset(env, config, base_seed, episode)
 
                 if episode >= num_episodes:
                     break
@@ -408,7 +427,8 @@ def train(
             print(f"[{algo.upper()}] --resume given but no progress checkpoint found; starting fresh.")
 
     # ── Tracking setup ───────────────────────────────────────────────────────
-    run_name   = f"{algo}_{scenario}_{int(time.time())}"
+    variant    = os.path.basename(os.path.dirname(ckpt_dir))
+    run_name   = f"{algo}_{variant}_{scenario}_s{config['training']['seed']}_{int(time.time())}"
     tb_log_dir = os.path.join(config["logging"]["tensorboard_dir"], run_name)
     writer     = SummaryWriter(log_dir=tb_log_dir)
     print(f"TensorBoard logs: {tb_log_dir}")
@@ -442,6 +462,7 @@ def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train RL traffic signal agent")
     p.add_argument("--algo",      default="dqn",    choices=["dqn", "ppo"])
     p.add_argument("--config",    default="configs/config.yaml")
+    p.add_argument("--variant",   default=None, help="Name under 'variants' in the config")
     p.add_argument("--episodes",  type=int, default=None, help="Override num_episodes")
     p.add_argument("--seed",      type=int, default=None,
                    help="Training seed. Checkpoints go to <checkpoint_dir>/seed<N>/.")
@@ -457,7 +478,7 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args   = _parse_args()
-    config = load_config(args.config)
+    config = apply_variant(load_config(args.config), args.variant)
 
     if args.episodes:
         config["training"]["num_episodes"] = args.episodes

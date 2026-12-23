@@ -66,12 +66,18 @@ class MaxPressureController:
     (the state vector doesn't carry per-outgoing-lane queue info).
     """
 
-    def __init__(self, env: Any) -> None:
+    def __init__(self, env: Any, protected_only: bool = False) -> None:
         self.env = env
+        # Score a phase only on movements it gives right of way ('G'). Counting
+        # yielding 'g' lanes too means the main phase always outscores the
+        # left-turn arrow that serves a subset of its lanes.
+        self.protected_only = protected_only
 
     def select_action(self, state: Any = None, explore: bool = False) -> int:
         env = self.env
         phase_states = [env._phase_states[idx] for idx in env._green_phase_indices]
+        if self.protected_only:
+            phase_states = [p.replace("g", "r") for p in phase_states]
         links = env._traci.trafficlight.getControlledLinks(env.tl_id)
         queue_fn = env._traci.lane.getLastStepHaltingNumber
 

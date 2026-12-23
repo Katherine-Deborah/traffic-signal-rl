@@ -80,6 +80,10 @@ class TrafficEnv(gym.Env):
         self.use_waiting = state_cfg.get("use_waiting_time", True)
         self.use_phase   = state_cfg.get("use_phase", True)
         self.normalize   = state_cfg.get("normalize", True)
+        # per_lane: one [queue, density, waiting] triple per lane instead of per
+        # road, so left-turn lanes are visible separately from through traffic.
+        self.per_lane    = state_cfg.get("per_lane", False)
+        self.lanes_per_edge = int(state_cfg.get("lanes_per_edge", 3))
         self.max_queue   = float(state_cfg.get("max_queue", 30))
         self.max_waiting = float(state_cfg.get("max_waiting", 300.0))
 
@@ -130,6 +134,7 @@ class TrafficEnv(gym.Env):
         self.current_phase_idx: int  = 0
         self.green_duration:    int  = 0   # seconds in current green phase
         self.step_count:        int  = 0
+        self.demand_scale:    float = 1.0  # SUMO --scale: multiplies the vehicle count
         self._sumo_running:     bool = False
         self.tripinfo_path: Optional[str] = None  # set to log every vehicle's trip
         self._prev_waiting:    float = 0.0  # for reward.type == "delta_waiting"
@@ -157,6 +162,8 @@ class TrafficEnv(gym.Env):
         # SUMO seed is drawn from Gymnasium's np_random.
         sumo_seed = int(self.np_random.integers(0, 2**31 - 1))
         cmd = self._sumo_cmd + ["--seed", str(sumo_seed)]
+        if self.demand_scale != 1.0:
+            cmd += ["--scale", str(self.demand_scale)]
         if self.tripinfo_path:
             cmd += ["--tripinfo-output", self.tripinfo_path,
                     "--tripinfo-output.write-unfinished", "true",
@@ -331,7 +338,7 @@ class TrafficEnv(gym.Env):
     # ──────────────────────────────────────────
 
     def _compute_state_size(self) -> int:
-        n = len(self.incoming_edges)
+        n = len(self.incoming_edges) * (self.lanes_per_edge if self.per_lane else 1)
         size = 0
         if self.use_queue:   size += n
         if self.use_density: size += n
@@ -343,17 +350,23 @@ class TrafficEnv(gym.Env):
     def _get_state(self) -> np.ndarray:
         features: List[float] = []
 
-        for edge in self.incoming_edges:
+        if self.per_lane:
+            domain = self._traci.lane
+            ids = [f"{e}_{i}" for e in self.incoming_edges for i in range(self.lanes_per_edge)]
+        else:
+            domain, ids = self._traci.edge, self.incoming_edges
+
+        for edge in ids:
             if self.use_queue:
-                q = self._traci.edge.getLastStepHaltingNumber(edge)
+                q = domain.getLastStepHaltingNumber(edge)
                 features.append(min(q / self.max_queue, 1.0) if self.normalize else float(q))
 
             if self.use_density:
-                d = self._traci.edge.getLastStepOccupancy(edge) / 100.0
+                d = domain.getLastStepOccupancy(edge) / 100.0
                 features.append(d)
 
             if self.use_waiting:
-                w = self._traci.edge.getWaitingTime(edge)
+                w = domain.getWaitingTime(edge)
                 features.append(
                     min(w / self.max_waiting, 1.0) if self.normalize else w
                 )

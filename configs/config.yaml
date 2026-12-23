@@ -76,6 +76,17 @@ training:
   device: "cpu"            # "auto" | "cpu" | "cuda". The networks are tiny: CPU beats this GPU
   torch_threads: 1         # one thread is as fast as four here, so runs can go side by side
 
+# Phase 3 experiments. Each overlays the sections above (train.py --variant NAME)
+# and saves to <checkpoint_dir>/phase3/NAME/seed<N>/.
+variants:
+  mixed:        # train and validate across demand levels
+    training: {demand_range: [1.0, 2.4], val_scales: [1.0, 1.8, 2.4]}
+  lanes:        # observe each lane, not each road
+    state: {per_lane: true}
+  mixed_lanes:  # both
+    training: {demand_range: [1.0, 2.4], val_scales: [1.0, 1.8, 2.4]}
+    state: {per_lane: true}
+
 mlflow:
   experiment_name: "traffic_rl_v3"
   tracking_uri: "mlruns"

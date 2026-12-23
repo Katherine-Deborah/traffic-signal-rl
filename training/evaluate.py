@@ -20,6 +20,7 @@ import argparse
 import os
 import sys
 import tempfile
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
@@ -53,14 +54,30 @@ def load_config(path: str) -> Dict[str, Any]:
         return yaml.safe_load(f)
 
 
+def apply_variant(config: Dict[str, Any], name: Optional[str]) -> Dict[str, Any]:
+    """Overlay config['variants'][name] and give it its own checkpoints and experiment."""
+    if not name:
+        return config
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in config.items()}
+    for section, values in config["variants"][name].items():
+        out[section].update(values)
+    out["training"]["checkpoint_dir"] = os.path.join(config["training"]["checkpoint_dir"], "phase3", name)
+    out["mlflow"]["experiment_name"] = f"{config['mlflow']['experiment_name']}_{name}"
+    return out
+
+
 def make_env(config: Dict[str, Any], scenario: str, gui: bool = False) -> TrafficEnv:
+    """scenario may carry a demand multiplier, e.g. 'normal@1.8'."""
+    scenario, _, scale = scenario.partition("@")
     cfg = dict(config)
     cfg["environment"] = dict(config["environment"])
     cfg["environment"]["route_file"] = f"routes_{scenario}.rou.xml"
     if gui:
         cfg["sumo"] = dict(config["sumo"])
         cfg["sumo"]["gui"] = True
-    return TrafficEnv(cfg, render_mode="human" if gui else None)
+    env = TrafficEnv(cfg, render_mode="human" if gui else None)
+    env.demand_scale = float(scale or 1.0)
+    return env
 
 
 # ──────────────────────────────────────────────
@@ -327,8 +344,10 @@ def _parse_args() -> argparse.Namespace:
                    help="Training seeds to evaluate, e.g. '0,1,2,3,4'. Loads "
                         "<checkpoint_dir>/seed<N>/{algo}_best.pt and reports spread across them.")
     p.add_argument("--scenario", default="normal",
-                   choices=["normal", "ns_peak", "ew_peak", "high"],
-                   help="Used if --scenarios is not given.")
+                   help="normal, ns_peak, ew_peak or high; 'normal@1.8' multiplies demand. "
+                        "Used if --scenarios is not given.")
+    p.add_argument("--variant",  default=None,
+                   help="Evaluate the agents of one config 'variants' entry.")
     p.add_argument("--scenarios", default=None,
                    help="Comma-separated list of scenarios to evaluate, e.g. "
                         "'normal,high'. Overrides --scenario. Produces one "
@@ -361,12 +380,12 @@ def run_evaluation(config: Dict[str, Any], scenario: str, args: argparse.Namespa
     ]
     for name, controller in baselines:
         results.append(evaluate(config, controller, name, args.episodes, scenario, args.gui))
-    results.append(
-        evaluate(
-            config, None, "Max-Pressure", args.episodes, scenario, args.gui,
-            controller_factory=MaxPressureController,
-        )
-    )
+    for name, factory in (
+        ("Max-Pressure", MaxPressureController),
+        ("MP-protected", partial(MaxPressureController, protected_only=True)),
+    ):
+        results.append(evaluate(config, None, name, args.episodes, scenario, args.gui,
+                                controller_factory=factory))
 
     # ── Trained agents: one checkpoint, or one per training seed ─────────────
     ckpt_dir = config["training"]["checkpoint_dir"]
@@ -395,7 +414,9 @@ def run_evaluation(config: Dict[str, Any], scenario: str, args: argparse.Namespa
             results.extend(runs)
 
     # ── Report ───────────────────────────────────────────────────────────────
-    suffix = "" if scenario == "normal" else f"_{scenario}"
+    suffix = "" if scenario == "normal" else f"_{scenario.replace('@', '_x')}"
+    if args.variant:
+        suffix = f"_{args.variant}{suffix}"
     if args.seeds:
         save_results_csv(per_seed, config["logging"]["metrics_dir"], f"per_seed{suffix}.csv")
     print_results_table(results)
@@ -405,7 +426,7 @@ def run_evaluation(config: Dict[str, Any], scenario: str, args: argparse.Namespa
 
 if __name__ == "__main__":
     args   = _parse_args()
-    config = load_config(args.config)
+    config = apply_variant(load_config(args.config), args.variant)
 
     scenarios = (
         [s.strip() for s in args.scenarios.split(",")] if args.scenarios else [args.scenario]
