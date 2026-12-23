@@ -219,12 +219,18 @@ rather than assuming one.
 
 ## The Baselines
 
+### Random (`baselines/random_policy.py`)
+
+Picks a phase uniformly at random: the floor.
+
 ### Fixed-time (`baselines/fixed_time.py`)
 
-Cycles through phases with an equal time split — 15 seconds each in a 60-second
-cycle across 4 phases — regardless of traffic conditions. Deliberately naive:
-with more phases, an equal split gets *more* wasteful (protected-left phases
-don't need as much green time as the main through phases).
+Cycles through the phases on a schedule, ignoring traffic. Two versions are
+reported: an equal 15 s split, and one whose main and left-turn green times are
+grid-searched (main 15-40 s, left 15-20 s, both directions alike) on the
+validation seeds of each traffic level. On `normal` the search picks the equal
+split, at the lower edge of the grid; shorter slots run into the minimum green.
+On `high` it picks 35 s main and 15 s left.
 
 ### Max-Pressure (`baselines/max_pressure.py`)
 
@@ -262,8 +268,14 @@ mlflow ui --backend-store-uri mlruns               # then open localhost:5000
 ## Evaluation (`training/evaluate.py`)
 
 Runs each controller (Fixed-time, Max-Pressure, DQN, PPO) for 5 episodes without
-exploration on the *same* held-out traffic seeds (10000–10004), disjoint from
-training and validation, and reports mean ± std across them.
+exploration on the *same* held-out traffic seeds (10000 onward, 20 by default),
+disjoint from training and validation. With `--seeds`, each training seed's model
+is scored separately (`results/metrics/per_seed*.csv`) and the table reports the
+mean and standard deviation across training seeds.
+
+```bash
+python training/evaluate.py --seeds 0,1,2,3,4 --scenarios normal,high
+```
 
 Metrics come from SUMO's `tripinfo` log (`env/trip_metrics.py`), one row per
 vehicle, including vehicles unfinished or never let onto the road at the end:
@@ -307,7 +319,7 @@ reward, but its greedy policy gridlocks the intersection at evaluation:
 permanently near-saturated can still score close to zero. It needs a term that
 anchors absolute congestion.
 
-The ablation models (both experiments) were trained for 200 episodes and picked
+The ablations are single training runs scored on 5 traffic seeds. The models (both experiments) were trained for 200 episodes and picked
 by training-episode reward, not on validation seeds; only their evaluation is new.
 
 ### Experiment 2: State Feature Ablation (`experiments/state_ablation.py`)
@@ -354,7 +366,8 @@ appears too easy to separate these feature sets.
 | `training` | `val_interval: 20` | Episodes between validation checks |
 | `training` | `val_seeds` | Traffic seeds used only to pick the best model |
 | `training` | `log_interval: 5` | Print progress every N episodes |
-| `training` | `device: "auto"` | `"auto"` uses GPU if available, else CPU |
+| `training` | `device: "cpu"` | The networks are small enough that CPU beat the laptop GPU; `"auto"` and `"cuda"` still work |
+| `training` | `torch_threads: 1` | CPU threads per training process |
 
 ## Outputs Summary
 
@@ -413,15 +426,18 @@ time over all queued vehicles and was wrongly labelled as per vehicle. The
 per-vehicle mean is the honest headline, but it is less sensitive to a few
 approaches left stuck, so `p95_delay` and `max_delay` are reported alongside.
 
+## Multi-seed Training
+
+`scripts/train_seeds.py` trains every (algorithm, seed) pair, `--jobs` at a time.
+`train.py --seed N` sets the network initialisation, exploration and training
+traffic, and writes to `results/checkpoints/seedN/`.
+
 ## Resumable Training (`training/train.py --resume`, `scripts/run_pipeline.py`)
 
-A full training run (500 episodes) takes over an hour — long enough to outlast
-whatever environment it's running in. Every `latest_interval` episodes (config:
-`training.latest_interval`, default 20), the training loop saves
-`{algo}_latest.pt` plus a small JSON progress sidecar. `--resume` picks both back
-up: an interrupted run loses at most `latest_interval` episodes rather than
-restarting from scratch. `experiments/reward_ablation.py --resume` and
-`experiments/state_ablation.py --resume` get the same behavior for free.
+A full run is 500 episodes. Every `training.latest_interval` episodes the loop
+saves `{algo}_latest.pt` and a progress file, and `--resume` continues from
+there. DQN's replay buffer is not saved, so a resumed run is not identical to an
+uninterrupted one.
 
 `scripts/run_pipeline.py` chains network generation → DQN training → PPO
 training → evaluation → training-curve plotting → reward ablation → state

@@ -139,7 +139,7 @@ def _train_dqn(
     save_interval   = config["training"]["save_interval"]
     latest_interval = config["training"].get("latest_interval", 20)
     ckpt_dir        = config["training"]["checkpoint_dir"]
-    base_seed       = config["training"]["seed"]
+    base_seed       = config["training"]["seed"] * 100_000 + 100_000
 
     if start_episode >= num_episodes:
         print(f"[DQN] Already complete ({start_episode}/{num_episodes} episodes). Nothing to do.")
@@ -149,7 +149,6 @@ def _train_dqn(
         print(f"[DQN] Resuming from episode {start_episode}/{num_episodes} "
               f"(best validation delay: {best_delay:.1f}s)")
 
-    global_step = 0
     t0          = time.time()
 
     for episode in range(start_episode, num_episodes):
@@ -158,6 +157,7 @@ def _train_dqn(
         ep_reward = 0.0
         done      = False
 
+        losses = []
         while not done:
             action     = agent.select_action(state, explore=True)
             next_state, reward, terminated, truncated, info = env.step(action)
@@ -171,14 +171,16 @@ def _train_dqn(
             result = agent.learn()
 
             if result:
-                writer.add_scalar("train/loss",    result["loss"], global_step)
-                mlflow.log_metric("loss",           result["loss"], step=global_step)
+                losses.append(result["loss"])
 
             ep_reward  += reward
             state       = next_state
-            global_step += 1
 
         agent.decay_epsilon()   # per-episode decay (see DQNAgent.decay_epsilon)
+
+        if losses:
+            writer.add_scalar("train/loss", np.mean(losses), episode)
+            mlflow.log_metric("loss", float(np.mean(losses)), step=episode)
 
         metrics      = env.get_episode_metrics()
         agent_metrics = agent.get_metrics()
@@ -255,7 +257,7 @@ def _train_ppo(
     save_interval   = config["training"]["save_interval"]
     latest_interval = config["training"].get("latest_interval", 20)
     ckpt_dir        = config["training"]["checkpoint_dir"]
-    base_seed       = config["training"]["seed"]
+    base_seed       = config["training"]["seed"] * 100_000 + 100_000
 
     if start_episode >= num_episodes:
         print(f"[PPO] Already complete ({start_episode}/{num_episodes} episodes). Nothing to do.")
@@ -366,6 +368,7 @@ def train(
     resume: bool = False,
 ) -> None:
     set_seed(config["training"]["seed"])
+    torch.set_num_threads(config["training"].get("torch_threads", 1))
     ckpt_dir = config["training"]["checkpoint_dir"]
     os.makedirs(ckpt_dir, exist_ok=True)
 
@@ -440,6 +443,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--algo",      default="dqn",    choices=["dqn", "ppo"])
     p.add_argument("--config",    default="configs/config.yaml")
     p.add_argument("--episodes",  type=int, default=None, help="Override num_episodes")
+    p.add_argument("--seed",      type=int, default=None,
+                   help="Training seed. Checkpoints go to <checkpoint_dir>/seed<N>/.")
     p.add_argument("--scenario",  default="normal",
                    choices=["normal", "ns_peak", "ew_peak", "high"])
     p.add_argument("--gui",       action="store_true", help="Open SUMO GUI")
@@ -456,6 +461,10 @@ if __name__ == "__main__":
 
     if args.episodes:
         config["training"]["num_episodes"] = args.episodes
+    if args.seed is not None:
+        config["training"]["seed"] = args.seed
+        config["training"]["checkpoint_dir"] = os.path.join(
+            config["training"]["checkpoint_dir"], f"seed{args.seed}")
 
     print(f"\n{'='*55}")
     print(f"  Algorithm : {args.algo.upper()}")

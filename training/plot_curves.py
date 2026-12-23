@@ -31,6 +31,7 @@ def load_config(path: str) -> dict:
 
 def _merged_history(
     client: MlflowClient, experiment_name: str, algo: str, metric_key: str,
+    seed: "int | None" = None,
 ) -> "tuple[List[int], List[float]]":
     """
     Merge a metric's history across *every* MLflow run for this algorithm,
@@ -55,6 +56,8 @@ def _merged_history(
     )
     merged: Dict[int, float] = {}
     for run in runs:
+        if seed is not None and run.data.params.get("training.seed") != str(seed):
+            continue
         for m in client.get_metric_history(run.info.run_id, metric_key):
             merged[m.step] = m.value
     steps = sorted(merged.keys())
@@ -74,12 +77,21 @@ def plot_training_curves(config: dict, output: str) -> None:
 
     curves: Dict[str, Dict[str, List]] = {}
     for algo in ["dqn", "ppo"]:
-        steps, rewards = _merged_history(client, experiment, algo, "episode_reward")
-        _,     waits   = _merged_history(client, experiment, algo, "mean_summed_wait")
-        if not steps:
+        per_seed = []
+        for seed in range(5):
+            steps, rewards = _merged_history(client, experiment, algo, "episode_reward", seed)
+            _,     waits   = _merged_history(client, experiment, algo, "mean_summed_wait", seed)
+            if steps:
+                per_seed.append((steps, rewards, waits))
+        if not per_seed:
             print(f"  No MLflow runs found for '{algo}' — skipping.")
             continue
-        curves[algo.upper()] = {"steps": steps, "reward": rewards, "waiting": waits}
+        n = min(len(p[0]) for p in per_seed)
+        curves[algo.upper()] = {
+            "steps": per_seed[0][0][:n],
+            "reward": np.array([p[1][:n] for p in per_seed]),
+            "waiting": np.array([p[2][:n] for p in per_seed]),
+        }
 
     if not curves:
         print("No training runs found in MLflow. Train first: python training/train.py")
@@ -88,58 +100,28 @@ def plot_training_curves(config: dict, output: str) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
     colors = dict(zip(curves.keys(), sns.color_palette("Set2", len(curves))))
 
-    outlier_notes = []
     for name, data in curves.items():
         steps = data["steps"]
         for ax, key, label in [
             (axes[0], "reward", "Episode Reward"),
             (axes[1], "waiting", "Summed Wait of Queued Vehicles (s)"),
         ]:
-            raw = data[key]
-            if not raw:
-                continue
-            ax.plot(steps, raw, alpha=0.25, color=colors[name])
-            smoothed = _smooth(raw)
-            smoothed_steps = steps[len(raw) - len(smoothed):]
-            ax.plot(
-                smoothed_steps,
-                smoothed,
-                label=name,
-                color=colors[name],
-                linewidth=2,
-            )
+            runs = data[key]
+            # median and min-max across seeds: one gridlocked episode cannot dominate
+            mid, lo, hi = (_smooth(f(runs, axis=0)) for f in (np.median, np.min, np.max))
+            x = steps[len(steps) - len(mid):]
+            ax.fill_between(x, lo, hi, color=colors[name], alpha=0.2)
+            ax.plot(x, mid, label=name, color=colors[name], linewidth=2)
             ax.set_xlabel("Episode")
             ax.set_ylabel(label)
             ax.set_title(label)
 
-            # Rare episodes (e.g. an unlucky exploration action triggering
-            # gridlock that never clears since time-to-teleport is disabled)
-            # can dwarf everything else on a linear axis. Clip the y-range to
-            # the 1st-99th percentile of the smoothed curve so normal training
-            # progress stays visible, and call out what got clipped.
-            arr = np.asarray(raw)
-            lo, hi = np.percentile(arr, [1, 99])
-            pad = 0.1 * (hi - lo + 1e-9)
-            ax.set_ylim(lo - pad, hi + pad)
-
-            outliers = np.where((arr < lo) | (arr > hi))[0]
-            if len(outliers):
-                worst = outliers[np.argmax(np.abs(arr[outliers] - np.median(arr)))]
-                outlier_notes.append(
-                    f"{name} ep {steps[worst]}: {label.lower()}={raw[worst]:.0f} (off-scale, clipped)"
-                )
-
-    axes[1].axhline(y=0, color="none")  # keep axis anchored sensibly
+    axes[0].set_yscale("symlog")
+    axes[1].set_yscale("log")
     for ax in axes:
         ax.legend()
 
-    if outlier_notes:
-        fig.text(
-            0.5, -0.04, "Clipped for readability — " + "; ".join(sorted(set(outlier_notes))),
-            ha="center", fontsize=8.5, style="italic", color="dimgray",
-        )
-
-    fig.suptitle("Training Curves — DQN vs PPO", fontsize=14, fontweight="bold")
+    fig.suptitle("Training Curves — median and range over training seeds", fontsize=14, fontweight="bold")
     os.makedirs(os.path.dirname(output), exist_ok=True)
     fig.savefig(output, bbox_inches="tight", dpi=150)
     plt.close(fig)
