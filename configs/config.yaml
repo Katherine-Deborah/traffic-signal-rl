@@ -86,6 +86,10 @@ variants:
   mixed_lanes:  # both
     training: {demand_range: [1.0, 2.4], val_scales: [1.0, 1.8, 2.4]}
     state: {per_lane: true}
+  mixed_lanes_queue:  # both, rewarding short queues: bounded by road length, unlike summed waiting
+    training: {demand_range: [1.0, 2.4], val_scales: [1.0, 1.8, 2.4]}
+    state: {per_lane: true}
+    reward: {type: "queue_length", scale: 0.01}
 
 mlflow:
   experiment_name: "traffic_rl_v3"
