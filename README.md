@@ -18,24 +18,28 @@ result numbers predate the per-vehicle measurement below.
 
 **Delay per vehicle** is the time lost to driving below desired speed plus the
 time spent queued before the vehicle could enter the road, averaged over every
-vehicle, including those unfinished when the hour ends. Mean ± std over 5
-held-out traffic seeds, in seconds:
+vehicle, including those unfinished when the hour ends. Seconds, 20 held-out
+traffic seeds:
 
 | Controller | Normal traffic | Heavy traffic (oversaturated) |
 |---|:---:|:---:|
-| Fixed-time (equal split) | 29.8 ± 0.5 | 672 ± 15 |
-| Max-Pressure | 15.9 ± 0.2 | 220 ± 25 |
-| DQN | 15.9 ± 0.2 | 173 ± 21 |
-| PPO | 15.9 ± 0.2 | 419 ± 84 |
+| Random phase | 56.2 ± 2.4 | 728 ± 20 |
+| Fixed-time, equal 15 s split | 29.8 ± 0.3 | 663 ± 22 |
+| Fixed-time, tuned per traffic level | 29.8 ± 0.3 | **86 ± 17** |
+| Max-Pressure | 15.9 ± 0.3 | 206 ± 35 |
+| DQN (5 training seeds) | 15.8 ± 0.04 | 274 ± 136 |
+| PPO (5 training seeds) | 15.9 ± 0.03 | 290 ± 39 |
 
-Read the heavy-traffic column with care:
+For baselines, ± is the spread across traffic seeds. For DQN and PPO it is the
+spread across independently trained models.
 
-- Both agents were trained on normal traffic, and each result is from **one
-  training run**.
-- DQN's lead is fragile: its last-episode model scores 629 s there, against 173 s
-  for the model picked on validation traffic (normal demand).
-- Averages hide stuck vehicles: the worst delay under DQN is 2142 s, longer than
-  under fixed-time (1520 s).
+- **Normal traffic:** all five training seeds of both agents match Max-Pressure.
+- **Heavy traffic:** the agents, trained only on normal traffic, lose to
+  Max-Pressure, and both lose badly to a fixed-time plan retimed for heavy demand
+  (35 s main, 15 s left). That plan was tuned on heavy validation traffic, which
+  the agents never saw.
+- **One training run is not enough:** DQN's heavy-traffic delay ranges from 185 s
+  to 544 s across seeds.
 
 ![Controller comparison](results/plots/comparison.png)
 
@@ -57,19 +61,20 @@ earlier DQN and PPO training run):
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests/                     # 26 unit tests, no SUMO needed
+python -m pytest tests/                     # 29 unit tests, no SUMO needed
 python network/generate_network.py          # generate the SUMO network + routes
-python training/train.py --algo dqn         # ~1 hr
+python training/train.py --algo dqn         # one model, ~1 hr on a laptop CPU
 python training/train.py --algo ppo         # ~45 min
-python training/evaluate.py                 # compare vs. Fixed-time + Max-Pressure
-python training/plot_curves.py
+python training/evaluate.py                 # compare against all baselines
 ```
 
-Or run the whole pipeline (network → both agents → evaluation → ablations),
-resumable if interrupted:
+To reproduce the table above (5 seeds each, two at a time, about 4-6 hours on a
+4-core laptop, safe to rerun after an interruption):
 
 ```bash
-python scripts/run_pipeline.py --core-only   # ~2 hrs, skips ablations
+python scripts/train_seeds.py --seeds 0,1,2,3,4 --jobs 2
+python training/evaluate.py --seeds 0,1,2,3,4 --scenarios normal,high
+python training/plot_curves.py
 ```
 
 ## How it works
@@ -86,9 +91,10 @@ a replay buffer and target network, and PPO (`agents/ppo_agent.py`), an
 on-policy actor-critic method with GAE and a clipped surrogate objective — are
 both implemented from scratch and trained independently on the same environment.
 
-**Baselines** — a naive fixed-time schedule and **Max-Pressure**
-(`baselines/max_pressure.py`), a static non-learned controller that's the
-standard strong comparison point in the traffic-signal-RL literature.
+**Baselines** — random phases, fixed-time (equal split, and green times tuned on
+validation traffic) and **Max-Pressure** (`baselines/max_pressure.py`), a
+non-learned controller that is a standard strong comparison point in the
+traffic-signal-RL literature.
 
 Full technical reference — hyperparameters, reward/state options, config
 reference, correctness notes, and the roadmap — lives in
@@ -101,12 +107,12 @@ traffic/
 ├── configs/config.yaml       # All hyperparameters and paths
 ├── env/traffic_env.py        # Gymnasium environment wrapping SUMO via traci
 ├── agents/                   # DQN and PPO, implemented from scratch
-├── baselines/                # Fixed-time and Max-Pressure controllers
+├── baselines/                # Random, fixed-time and Max-Pressure controllers
 ├── network/                  # SUMO network/route generation
 ├── training/                 # train.py, evaluate.py, plot_curves.py
 ├── experiments/               # Reward and state-feature ablations
-├── scripts/run_pipeline.py   # Full pipeline, resumable via --start-from
-├── tests/                    # 26 unit tests, no SUMO needed
+├── scripts/                  # Multi-seed training, pipeline, GIF recording
+├── tests/                    # 29 unit tests, no SUMO needed
 └── results/                  # Checkpoints, metrics, plots
 ```
 
@@ -116,7 +122,7 @@ traffic/
 python -m pytest tests/
 ```
 
-26 unit tests cover the pieces that fail silently: replay-buffer shapes, the
+29 unit tests cover the pieces that fail silently: replay-buffer shapes, the
 epsilon schedule, hand-verified GAE computations, and Max-Pressure's
 phase-pressure arithmetic, and the per-vehicle metrics — all runnable without a SUMO installation.
 
