@@ -47,3 +47,6 @@ requirements.md
 # Pipeline run logs (regenerated each run)
 results/pipeline.log
 results/pipeline_stdout.log
+
+# Phase 3 training runs: only the chosen *_best.pt models are committed (with git add -f)
+results/checkpoints/phase3/

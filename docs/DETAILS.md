@@ -113,8 +113,12 @@ has become, unlike `waiting_time`/`queue_length`/`combined` which grow with the
 absolute backlog. See the [reward ablation](#experiment-1-reward-function-ablation)
 below for why that turns out to matter.
 
-All rewards are scaled by `reward.scale = 0.001` to keep values in a stable range
+All rewards are scaled by `reward.scale` (0.001 by default, 0.01 for the final
+queue-reward agents) to keep values in a stable range
 for neural network training.
+
+With `state.per_lane: true` the queue, density and waiting features are given per
+lane (12 lanes), and the state has 41 values.
 
 ---
 
@@ -242,6 +246,13 @@ requires no training and is provably throughput-maximizing under mild
 assumptions; it's the standard strong baseline used throughout the
 traffic-signal-RL literature (RESCO, PressLight, MPLight).
 
+The main green also lets left turns go if there is a gap (a yielding, lowercase
+`g` in SUMO). Counting those lanes makes the main phase's lanes a superset of the
+left-turn arrow's, so the arrow is never chosen. `protected_only=True` scores only
+movements with right of way (`MP-protected` in the results). It is far better
+under load (82 s against 206 s) and slightly worse on normal traffic (16.3 against
+15.9 s).
+
 The pressure computation is factored into a pure function
 (`compute_phase_pressures`) so it's unit-testable without a running SUMO
 instance — see `tests/test_max_pressure.py`.
@@ -267,15 +278,18 @@ mlflow ui --backend-store-uri mlruns               # then open localhost:5000
 
 ## Evaluation (`training/evaluate.py`)
 
-Runs each controller (Fixed-time, Max-Pressure, DQN, PPO) for 5 episodes without
-exploration on the *same* held-out traffic seeds (10000 onward, 20 by default),
+Runs each controller for 20 episodes (by default) without exploration on the
+*same* held-out traffic seeds (10000 onward),
 disjoint from training and validation. With `--seeds`, each training seed's model
 is scored separately (`results/metrics/per_seed*.csv`) and the table reports the
 mean and standard deviation across training seeds.
 
 ```bash
-python training/evaluate.py --seeds 0,1,2,3,4 --scenarios normal,high
+python training/evaluate.py --seeds 0,1,2,3,4 --scenarios normal,normal@1.8,high
+python training/evaluate.py --seeds 0,1,2,3,4 --scenarios high --variant mixed_lanes_queue
 ```
+
+`normal@1.8` multiplies the vehicle count of a scenario by 1.8.
 
 Metrics come from SUMO's `tripinfo` log (`env/trip_metrics.py`), one row per
 vehicle, including vehicles unfinished or never let onto the road at the end:
@@ -431,6 +445,37 @@ approaches left stuck, so `p95_delay` and `max_delay` are reported alongside.
 `scripts/train_seeds.py` trains every (algorithm, seed) pair, `--jobs` at a time.
 `train.py --seed N` sets the network initialisation, exploration and training
 traffic, and writes to `results/checkpoints/seedN/`.
+
+## Heavy-traffic Investigation
+
+`experiments/diagnose_heavy.py` runs the first agents and the baselines at four
+demand levels and records delay for left-turning and other vehicles, phase
+switches, share of decisions on the left-turn arrows, and how often the queue
+input is at its cap (`results/metrics/diagnosis_heavy.csv`).
+
+| Explanation tested | Result |
+|---|---|
+| Agents never learn to use the left-turn arrow | Supported: arrow share 0 at normal demand; left turns carry most of the excess delay |
+| Switching too often loses capacity to yellow | Rejected: doubling the minimum green did not help |
+| Queue input saturates at 30 vehicles | Not the trigger: the gap opens at 1.8x, where the cap is never reached |
+
+Variants (`variants` in `config.yaml`) were screened on validation seeds, 2
+training seeds each. Geometric mean of delay over 1.0x, 1.4x, 1.8x and heavy:
+
+| Variant | DQN | PPO |
+|---|:---:|:---:|
+| `lanes` (per-lane state) | 50.7 | 42.5 |
+| `mixed` (mixed-demand training) | 38.7 | 43.2 |
+| `mixed_lanes` | 30.1 | 492 (one run collapsed) |
+| `mixed_lanes_queue` (chosen) | 29.2 | 40.3 |
+
+The winner was then trained on 3 more seeds and scored on the test seeds. Run
+`python experiments/diagnose_heavy.py --screen <variants>` to redo the screening
+(`results/metrics/screen_heavy.csv`).
+
+Limits: `heavy` has a slightly higher share of turning traffic than mixed-demand
+training (which scales `normal`); PPO's hyperparameters were not tuned; each
+screening score rests on 2 training seeds.
 
 ## Resumable Training (`training/train.py --resume`, `scripts/run_pipeline.py`)
 
